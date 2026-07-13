@@ -1,0 +1,2248 @@
+import logging
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.model_selection import train_test_split, TimeSeriesSplit
+import warnings
+from typing import Dict, List, Tuple, Optional, Set
+from pandas.api.types import is_numeric_dtype
+import matplotlib.pyplot as plt
+import seaborn as sns
+from pathlib import Path
+from sklearn.feature_selection import RFECV
+from sklearn.metrics import make_scorer
+import lightgbm as lgb
+
+warnings.filterwarnings("ignore")
+
+
+class FeatureSelector:
+    """
+    Production-ready feature selection for intermittent demand forecasting.
+    Ensures deterministic results and handles segment-based modeling.
+    """
+
+    def __init__(
+        self,
+        date_column="Sales_Date",
+        target_column="Sales_Qty",
+        segmentation_columns=None,
+        verbose=False,
+        random_state=42,
+        log_file="feature_selection_pipeline.log",
+    ):
+        """Initialize feature selector with fixed parameters for reproducibility."""
+
+        self.date_column = date_column
+        self.target_column = target_column
+        self.segmentation_columns = segmentation_columns or [] #"Sub_World_Area"
+        self.log_file = log_file
+        self.verbose = verbose
+        self.groupby_columns = ["Sub_World_Area", "Model_Family"]
+        self.sort_by = [
+            "Sales_Date",
+            "Sub_World_Area",
+            "Model_Family",
+        ]
+        self.model_family_as_feature = True
+
+        self.random_state = random_state
+
+        # Feature categories for organized selection
+        self.feature_categories = {
+            "intermittent": [],
+            "external": [],
+            "temporal": [],
+            "interaction": [],
+            "segment": [],
+            "target_lags": [],
+        }
+        self.essential_features = {
+            "core_business": [
+                # 'Sub_World_Area',
+                # # 'Product_Line_Group',
+                # "Model_Family",
+                "Average_Unit_Price",
+            ],
+            "temporal": [
+                "Fiscal_Month",
+                'Fiscal_Quarter',
+                "Fiscal_Year",
+            ],
+            "external": [
+                "ARCA_OIL_And_GAS_Index",
+                "Dow_Jones_Index",
+                "WTI_Stock_Value",
+                "Fidelity_Chemical_Index",
+                "Total_Rig_Count",
+            ],
+            "target_lags": [
+                # 'Sales_Qty_lag_1',
+                # # 'Sales_Qty_lag_2',
+                # # 'Sales_Qty_lag_3',
+                # 'Sales_Qty_lag_4',
+                # # 'Sales_Qty_lag_8',
+                # 'Sales_Qty_lag_12',
+                # 'Sales_Qty_lag_1_Unknown',
+                # # 'Sales_Qty_lag_2_Unknown',
+                # # 'Sales_Qty_lag_3_Unknown',
+                # 'Sales_Qty_lag_4_Unknown',
+                # # 'Sales_Qty_lag_8_Unknown',
+                # 'Sales_Qty_lag_12_Unknown',
+                # 'Sales_Qty_rollmean_4',
+                # 'Sales_Qty_rollmean_12',
+                # 'Sales_Qty_rollstd_4_Unknown',
+                # 'Sales_Qty_rollstd_12_Unknown',
+                # 'Sales_Qty_rollmean_4_Unknown',
+                # 'Sales_Qty_rollmean_12_Unknown',
+                # 'Sales_Qty_rollstd_4',
+                # 'Sales_Qty_rollstd_12',
+                # 'Sales_Qty_momentum_4',
+                # 'Sales_Qty_momentum_12'
+            ],
+        }
+
+        # Flatten essential features for easy checking
+        self.all_essential_features = []
+        for category_features in self.essential_features.values():
+            self.all_essential_features.extend(category_features)
+
+        # Store selection results
+        self.selected_features = {}
+        self.feature_importance_results = {}
+        self.validation_metrics = {}
+
+    def _log(self, message, level="info"):
+        """Centralized logging function"""
+        if self.verbose:
+            print(message)
+        # Always append to log file (no truncation)
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(str(message) + "\n")
+
+    def select_features_for_horizon(self, df, horizon, **kwargs):
+        """
+        Convenience wrapper for horizon-specific feature selection.
+
+        This ensures all selection logic properly accounts for the horizon.
+        """
+
+        if self.verbose:
+            self._log(f"\n{'='*80}")
+            self._log(f"FEATURE SELECTION FOR HORIZON {horizon} WEEKS")
+            self._log(f"{'='*80}")
+
+        # Set default parameters optimized for different horizons
+        default_kwargs = {
+            "method": "lightgbm",
+            "preserve_essential": True,
+            "use_balanced_scoring": True,
+            "force_diversity": True,
+            "return_dataframe": True,
+        }
+
+        # Adjust target_n_features based on horizon
+        # if horizon <= 4:
+        #     default_kwargs["target_n_features"] = 40  # More features for short-term
+        # elif horizon <= 26:
+        #     default_kwargs["target_n_features"] = 30  # Medium for mid-term
+        # else:
+        #     default_kwargs["target_n_features"] = 20  # Fewer for long-term
+
+        # Merge user kwargs with defaults (user kwargs take precedence)
+        merged_kwargs = {**default_kwargs, **kwargs}
+
+        # Call main selection with horizon
+        results = self.select_features(df, horizon=horizon, **merged_kwargs)
+
+        # Store horizon in results
+        results["horizon"] = horizon
+
+        return results
+
+    def select_features(
+        self,
+        df,
+        method="xgboost",
+        target_n_features=35,
+        min_importance_threshold=0.0001,
+        max_correlation=0.90,
+        use_balanced_scoring=True,
+        force_diversity=True,
+        preserve_essential=True,
+        return_dataframe=True,
+        horizon=None,
+        use_tscv=True,
+    ):
+        """
+        Main feature selection pipeline with balanced scoring option.
+        """
+        if self.verbose:
+            self._log("=" * 80)
+            self._log("FEATURE SELECTION PIPELINE")
+            if horizon is not None:
+                self._log(f"Horizon: {horizon} weeks")
+            self._log("=" * 80)
+        if self.verbose:
+            self._log("=" * 80)
+            self._log("FEATURE SELECTION PIPELINE")
+            self._log("=" * 80)
+        if horizon is not None:
+            df = self._filter_features_by_horizon(df, horizon)
+            base_exclude = [self.date_column, self.target_column] + self.segmentation_columns
+            feature_cols = [c for c in df.columns if c not in base_exclude] 
+            if self.verbose:
+                self._log(f"\nFiltered features for horizon {horizon}w")
+                self._log(f"  Remaining raw features (before pruning): {len(feature_cols)}")
+
+            # 2) Categorize features (so prune funcs know what's external/trend)
+            self._categorize_features(df, feature_cols)
+
+            # 3) Horizon-specific essential features (lags, rolling, etc.)
+            essential_for_h = self.get_essential_features_for_horizon(df, horizon)
+            essential_for_h = [f for f in essential_for_h if f in df.columns]
+
+            # Remove essentials from candidate features, so pruning/importance acts on the rest
+            feature_cols = [f for f in feature_cols if f not in essential_for_h]
+
+            # 4) Prune externals and trend features among the non-essential features
+            feature_cols = self._prune_external_features(feature_cols, horizon)
+            feature_cols = self._prune_trend_features(feature_cols, horizon)
+
+            if self.verbose:
+                self._log(f"  After pruning externals/trends: {len(feature_cols)} non-essential features")
+                self._log(f"  Essential (always keep) for {horizon}w: {len(essential_for_h)}")
+
+            # 5) Rebuild df to include only:
+            #    date, target, seg columns, pruned non-essential, and essential features
+            keep_cols = (
+                [self.date_column, self.target_column] +
+                self.segmentation_columns +
+                list(set(feature_cols) | set(essential_for_h))
+            )
+            # Only keep columns that exist
+            keep_cols = [c for c in keep_cols if c in df.columns]
+
+            df = df[keep_cols].copy()
+        else:
+            # No horizon → you can still build feature_cols here if you like
+            base_exclude = [self.date_column, self.target_column] + self.segmentation_columns
+            feature_cols = [c for c in df.columns if c not in base_exclude]
+            self._categorize_features(df, feature_cols)
+            essential_for_h = []  # or handle differently when horizon is None
+        
+        # Identify essential features present in the dataframe
+        if horizon is not None and preserve_essential:
+            essential_present = self.get_essential_features_for_horizon(df, horizon)
+        else:
+            # Original behavior
+            essential_present = [
+                f for f in self.all_essential_features if f in df.columns
+            ]
+
+        essential_present = essential_present if preserve_essential else []
+
+        # essential_present = [f for f in self.all_essential_features if f in df.columns]
+        # essential_present = essential_present if preserve_essential else []
+        if preserve_essential and self.verbose:
+            self._log(f"\nEssential features to preserve: {len(essential_present)}")
+            if horizon is not None:
+                lag_essentials = [f for f in essential_present if "_lag_" in f]
+                if lag_essentials:
+                    self._log(
+                        f"  Essential lags for h={horizon}w: {lag_essentials[:5]}"
+                    )
+
+        # Step 1: Categorize features
+        self._categorize_features(df)
+
+        # Step 2: Basic quality checks
+        quality_features = self._quality_filter(df, essential_present)
+
+        quality_features_uncorr = self._remove_correlated_features(
+            df[quality_features + [self.target_column]],
+            essential_present,
+            max_correlation,
+        )
+
+        if method == "rfecv_lgbm":
+            if self.verbose:
+                self._log("\nRunning RFECV (LightGBM, time-series aware)...")
+
+            # Decide which meta columns to drop:
+            # - If Model_Family varies -> keep it as categorical (set dtype beforehand in your pipeline)
+            # - If Sub_World_Area/Product_Line_Group are constant in this frame -> drop them
+            drop_non_predictors = []
+            for c in ["Sub_World_Area", "Model_Family"]:
+                if c in df.columns:
+                    if df[c].nunique() <= 1:
+                        drop_non_predictors.append(c)
+
+            r = self.rfecv_select(
+                df_train_eng=df,
+                n_splits=3,
+                min_features=max(
+                    20, min(60, int(0.25 * len(df.columns)))
+                ),  # heuristic; tune
+                step=1,
+                scorer="neg_rmse",
+                random_state=self.random_state,
+                drop_non_predictors=drop_non_predictors,
+            )
+
+            selected_from_rfe = r["selected"]
+            self.selected_features = {
+                "final": selected_from_rfe,
+                "essential": [],  # RFECV directly picks
+                "importance_selected": selected_from_rfe,
+                "by_category": self._group_by_category(selected_from_rfe, []),
+                "importance_scores": {f: 1.0 for f in selected_from_rfe},  # placeholder
+                "validation": self._validate_selection(df, selected_from_rfe, []),
+            }
+            if self.verbose:
+                self._log(f"RFECV selected {len(selected_from_rfe)} features.")
+            if return_dataframe:
+                df_filtered = self.get_selected_features_df(df)
+                self.selected_features["dataframe"] = df_filtered
+            return self.selected_features
+
+        if use_tscv:
+            # USE THIS for production to prevent leakage
+            if use_balanced_scoring:
+                importance_df = self._calculate_balanced_importance(
+                    df, quality_features_uncorr, method
+                )
+            else:
+                importance_df = self._calculate_importance(
+                    df[quality_features_uncorr + [self.target_column]], method
+                )
+        else:
+            # OLD METHOD - only use for debugging/comparison
+            if self.verbose:
+                self._log(
+                    "\n    WARNING: Using old importance method (potential leakage)"
+                )
+
+            if use_balanced_scoring:
+                importance_df = self._calculate_balanced_importance(
+                    df, quality_features_uncorr, method
+                )
+            else:
+                importance_df = self._calculate_importance(
+                    df[quality_features_uncorr + [self.target_column]], method
+                )
+
+        self.selected_features = {"importance_scores": {}}
+        self.selected_features["importance_scores"] = importance_df.set_index(
+            "feature"
+        )["importance"].to_dict()
+        if self.verbose:
+            self._log(f"\n Importance calculated for {len(importance_df)} features")
+
+        if preserve_essential:
+            # Reduce the number of features to select from importance ranking
+            adjusted_target_n = max(0, target_n_features - len(essential_present))
+            if self.verbose:
+                self._log(
+                    f"\nAdjusted selection target: {adjusted_target_n} + {len(essential_present)} essential = {target_n_features}"
+                )
+        else:
+            adjusted_target_n = target_n_features
+
+        if preserve_essential:
+            # Remove essential features from importance ranking to avoid double-counting
+            importance_df_filtered = importance_df[
+                ~importance_df["feature"].isin(essential_present)
+            ]
+        else:
+            importance_df_filtered = importance_df
+
+        # Step 4: Select features based on importance and diversity
+        if force_diversity:
+            selected_from_importance = self._select_diverse_features_balanced(
+                importance_df_filtered, adjusted_target_n, min_importance_threshold
+            )
+        else:
+            selected_from_importance = self._select_top_features(
+                importance_df_filtered, adjusted_target_n, min_importance_threshold
+            )
+
+        if preserve_essential:
+            selected = essential_present + selected_from_importance
+            # Remove any duplicates while preserving order
+            selected = list(dict.fromkeys(selected))
+        else:
+            selected = selected_from_importance
+
+        # Step 5: Remove highly correlated features from final selection
+        selected = self._remove_correlated_from_selection(
+            df, selected, essential_present, max_correlation
+        )
+
+        # Step 6: Validate selection
+        validation_results = self._validate_selection(df, selected, essential_present)
+
+        # Store results
+        self.selected_features = {
+            "final": selected,
+            "essential": essential_present,
+            "importance_selected": selected_from_importance,
+            "by_category": self._group_by_category(selected, essential_present),
+            "importance_scores": importance_df.set_index("feature")[
+                "importance"
+            ].to_dict(),
+            "validation": validation_results,
+        }
+
+        if self.verbose:
+            self._print_selection_summary()
+
+        # Optionally return filtered dataframe
+        if return_dataframe:
+            df_filtered = self.get_selected_features_df(df)
+            self.selected_features["dataframe"] = df_filtered
+
+        return self.selected_features
+
+    def _filter_features_by_horizon(self, df, horizon):
+        """
+        Filter features to only include those valid for the given horizon.
+
+        Remove target lag features where lag <= horizon to prevent leakage.
+        """
+
+        if self.verbose:
+            self._log(f"\n  Filtering features for horizon {horizon}w...")
+
+        features_to_drop = []
+        features_kept = []
+
+        for col in df.columns:
+            # Skip essential columns
+            if (
+                col
+                in [self.date_column, self.target_column] + self.segmentation_columns
+            ):
+                continue
+
+            # Check target lag features
+            if "Sales_Qty_lag_" in col or f"{self.target_column}_lag_" in col:
+                try:
+                    # Extract lag number from feature name
+                    # Handle patterns like: Sales_Qty_lag_4, Sales_Qty_lag_4_Unknown
+                    if "_Unknown" in col:
+                        lag_str = col.split("_lag_")[1].split("_Unknown")[0]
+                    else:
+                        lag_str = col.split("_lag_")[1].split("_")[0]
+
+                    lag_num = int(lag_str)
+
+                    # CRITICAL: Only keep if lag > horizon (not >=)
+                    if lag_num <= horizon:
+                        features_to_drop.append(col)
+                        if self.verbose:
+                            self._log(
+                                f"    ✗ Dropping {col} (lag {lag_num} <= horizon {horizon})"
+                            )
+                    else:
+                        features_kept.append((col, lag_num))
+
+                except (ValueError, IndexError) as e:
+                    # If we can't parse the lag number, keep the feature
+                    if self.verbose:
+                        self._log(f"    ? Keeping {col} (couldn't parse lag number)")
+                    continue
+
+            # Check rolling mean/std features
+            elif "rollmean_" in col or "rollstd_" in col:
+                try:
+                    # Extract window size: Sales_Qty_rollmean_4, Sales_Qty_rollstd_12
+                    if "_Unknown" in col:
+                        window_str = col.split(
+                            "rollmean_" if "rollmean_" in col else "rollstd_"
+                        )[1].split("_Unknown")[0]
+                    else:
+                        window_str = col.split(
+                            "rollmean_" if "rollmean_" in col else "rollstd_"
+                        )[1].split("_")[0]
+
+                    window_size = int(window_str)
+
+                    # Rolling features need window > horizon
+                    if window_size <= horizon:
+                        features_to_drop.append(col)
+                        if self.verbose:
+                            self._log(
+                                f"    ✗ Dropping {col} (window {window_size} <= horizon {horizon})"
+                            )
+                    else:
+                        features_kept.append((col, window_size))
+
+                except (ValueError, IndexError):
+                    # Can't parse, keep it
+                    continue
+
+            # Check EMA features
+            elif "_ema_" in col:
+                try:
+                    # Extract span: Sales_Qty_ema_4
+                    span_str = col.split("_ema_")[1].split("_")[0]
+                    span = int(span_str)
+
+                    # EMA features need span > horizon
+                    if span <= horizon:
+                        features_to_drop.append(col)
+                        if self.verbose:
+                            self._log(
+                                f"    ✗ Dropping {col} (span {span} <= horizon {horizon})"
+                            )
+                    else:
+                        features_kept.append((col, span))
+
+                except (ValueError, IndexError):
+                    continue
+
+            # Check momentum features
+            elif "_momentum_" in col:
+                try:
+                    # Extract lookback: Sales_Qty_momentum_4, Sales_Qty_momentum_12
+                    momentum_str = col.split("_momentum_")[1].split("_")[0]
+                    lookback = int(momentum_str)
+
+                    # Momentum features need lookback > horizon
+                    if lookback <= horizon:
+                        features_to_drop.append(col)
+                        if self.verbose:
+                            self._log(
+                                f"    ✗ Dropping {col} (lookback {lookback} <= horizon {horizon})"
+                            )
+                    else:
+                        features_kept.append((col, lookback))
+
+                except (ValueError, IndexError):
+                    continue
+
+            # Check lag ratio features
+            elif "_lag_ratio_" in col:
+                try:
+                    # Extract both lag numbers: Sales_Qty_lag_ratio_1_4
+                    ratio_part = col.split("_lag_ratio_")[1]
+                    lags = [int(x) for x in ratio_part.split("_")[:2]]
+
+                    # Keep only if BOTH lags > horizon
+                    if any(lag <= horizon for lag in lags):
+                        features_to_drop.append(col)
+                        if self.verbose:
+                            self._log(
+                                f"    ✗ Dropping {col} (lags {lags} conflict with horizon {horizon})"
+                            )
+                    else:
+                        features_kept.append((col, min(lags)))
+
+                except (ValueError, IndexError):
+                    continue
+
+        # Apply filtering
+        df_filtered = df.drop(columns=features_to_drop, errors="ignore")
+
+        if self.verbose:
+            self._log(f"\n  Filtering Summary:")
+            self._log(f"    Dropped: {len(features_to_drop)} features")
+            self._log(f"    Kept: {len(features_kept)} horizon-dependent features")
+            self._log(
+                f"    Total remaining: {len(df_filtered.columns) - len([self.date_column, self.target_column] + self.segmentation_columns)} features"
+            )
+
+            if features_kept:
+                self._log(f"\n  Valid features for h={horizon}w:")
+                # Group by feature type
+                lags = [
+                    (f, v)
+                    for f, v in features_kept
+                    if "_lag_" in f and "_ratio_" not in f
+                ]
+                rolls = [(f, v) for f, v in features_kept if "roll" in f]
+
+                if lags:
+                    self._log(
+                        f"    Lags (n={len(lags)}): {sorted(set(v for _, v in lags))}"
+                    )
+                if rolls:
+                    self._log(
+                        f"    Rolling windows (n={len(rolls)}): {sorted(set(v for _, v in rolls))}"
+                    )
+
+        return df_filtered
+
+    def _calculate_balanced_importance(
+        self, df: pd.DataFrame, quality_features: List[str], method: str
+    ) -> pd.DataFrame:
+        """
+        Calculate feature importance with balanced scoring to prevent dominance.
+        """
+        if self.verbose:
+            self._log("\n  Calculating balanced importance scores...")
+        
+        # Get importance using TSCV
+        importance_df = self._calculate_importance(
+            df[quality_features + [self.target_column]], 
+            method=method
+        )
+        
+        # Apply log scaling to reduce dominance
+        max_imp = importance_df["importance"].max()
+        if max_imp > 0:
+            # Square root to compress range (less aggressive than log)
+            importance_df["importance"] = np.sqrt(importance_df["importance"])
+            # Re-normalize
+            importance_df["importance"] = (
+                importance_df["importance"] / importance_df["importance"].max()
+            )
+        
+        # Sort again after transformation
+        importance_df = importance_df.sort_values(
+            by=["importance", "feature"], 
+            ascending=[False, True]
+        ).reset_index(drop=True)
+        
+        return importance_df
+
+    def _calculate_importance(self, df: pd.DataFrame, method: str = 'lightgbm',
+                                n_splits: int = 3) -> pd.DataFrame:
+        """
+        Original importance calculation method.
+        """
+        if self.verbose:
+            self._log(f"\n  Calculating importance using {n_splits}-fold TimeSeriesSplit...")
+        
+        feature_cols = [c for c in df.columns if c != self.target_column]
+        X = df[feature_cols].copy()
+        y = df[self.target_column].copy()
+        
+        # Handle missing values
+        for col in X.columns:
+            if X[col].isna().any():
+                fill_value = X[col].median() if pd.api.types.is_numeric_dtype(X[col]) else 0
+                if pd.isna(fill_value):
+                    fill_value = 0
+                X[col] = X[col].fillna(fill_value)
+        
+        # Time-series cross-validation
+        tscv = TimeSeriesSplit(n_splits=n_splits)
+        
+        # Store importance from each fold
+        importance_accumulator = {feat: [] for feat in feature_cols}
+        fold_scores = []
+        
+        for fold_num, (train_idx, val_idx) in enumerate(tscv.split(X)):
+            if self.verbose:
+                self._log(f"    Fold {fold_num + 1}/{n_splits}: "
+                    f"train={len(train_idx)}, val={len(val_idx)}")
+            
+            X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+            y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+            
+            # Train model
+            if method == 'lightgbm':
+                model = lgb.LGBMRegressor(
+                    objective="tweedie",
+                    tweedie_variance_power=1.5,
+                    n_estimators=100,
+                    learning_rate=0.05,
+                    num_leaves=31,
+                    min_child_samples=20,
+                    subsample=1.0,
+                    colsample_bytree=1.0,
+                    reg_alpha=0.1,
+                    reg_lambda=1.0,
+                    random_state=self.random_state + fold_num,
+                    verbose=-1,
+                    force_row_wise=True
+                )
+                
+                model.fit(X_train, y_train)
+                
+                # Get importance from this fold
+                for feat, imp in zip(feature_cols, model.feature_importances_):
+                    importance_accumulator[feat].append(imp)
+                
+                # Calculate fold score
+                y_pred = model.predict(X_val)
+                fold_rmse = np.sqrt(np.mean((y_val - y_pred) ** 2))
+                fold_scores.append(fold_rmse)
+                
+                if self.verbose:
+                    self._log(f"      Fold RMSE: {fold_rmse:.4f}")
+            
+            elif method == 'xgboost':
+                import xgboost as xgb
+                
+                params = {
+                    'objective': 'reg:tweedie',
+                    'tweedie_variance_power': 1.5,
+                    'max_depth': 4,
+                    'learning_rate': 0.05,
+                    'subsample': 1.0,
+                    'colsample_bytree': 1.0,
+                    'min_child_weight': 10,
+                    'gamma': 0.1,
+                    'reg_alpha': 0.1,
+                    'reg_lambda': 1.0,
+                    'seed': self.random_state + fold_num,
+                    'random_state': self.random_state + fold_num,
+                    'nthread': 1,
+                    'tree_method': 'exact'
+                }
+                
+                dtrain = xgb.DMatrix(X_train, label=y_train, feature_names=feature_cols)
+                dval = xgb.DMatrix(X_val, label=y_val, feature_names=feature_cols)
+                
+                model = xgb.train(params, dtrain, num_boost_round=100)
+                
+                # Get importance
+                importance = model.get_score(importance_type='gain')
+                
+                for feat in feature_cols:
+                    imp_value = importance.get(feat, 0)
+                    importance_accumulator[feat].append(imp_value)
+                
+                # Calculate fold score
+                y_pred = model.predict(dval)
+                fold_rmse = np.sqrt(np.mean((y_val - y_pred) ** 2))
+                fold_scores.append(fold_rmse)
+                
+                if self.verbose:
+                    self._log(f"      Fold RMSE: {fold_rmse:.4f}")
+            
+            else:
+                raise ValueError(f"Method {method} not supported")
+        
+        # Average importance across folds
+        avg_importance = {}
+        std_importance = {}
+        
+        for feat, imps in importance_accumulator.items():
+            avg_importance[feat] = np.mean(imps)
+            std_importance[feat] = np.std(imps)
+        
+        importance_df = pd.DataFrame([
+            {
+                "feature": feat,
+                "importance": avg_importance[feat],
+                "importance_std": std_importance[feat],
+                "cv_score": np.mean(fold_scores)
+            }
+            for feat in feature_cols
+        ])
+        
+        # Normalize to [0, 1]
+        max_importance = importance_df["importance"].max()
+        if max_importance > 0:
+            importance_df["importance"] = importance_df["importance"] / max_importance
+            importance_df["importance_std"] = importance_df["importance_std"] / max_importance
+        
+        # Sort by importance
+        importance_df = importance_df.sort_values(
+            by=["importance", "feature"], 
+            ascending=[False, True]
+        ).reset_index(drop=True)
+        
+        if self.verbose:
+            self._log(f"\n  Average CV RMSE: {np.mean(fold_scores):.4f} ± {np.std(fold_scores):.4f}")
+            self._log(f"  Top 10 features by importance:")
+            for idx, row in importance_df.head(10).iterrows():
+                self._log(f"    {idx+1}. {row['feature']}: {row['importance']:.4f} "
+                    f"(±{row['importance_std']:.4f})")
+        
+        return importance_df
+
+    def _remove_correlated_from_selection(
+        self, df: pd.DataFrame, selected_features: List[str],essential_features: List[str],threshold: float = 0.90) -> List[str]:
+        """
+        Remove highly correlated features from the final selection.
+        """
+        if len(selected_features) <= 1:
+            return selected_features
+
+        # Calculate correlation matrix for selected features
+        numeric_features = [
+            f for f in selected_features if f in df.columns and is_numeric_dtype(df[f])
+        ]
+
+        if len(numeric_features) <= 1:
+            return selected_features
+        
+        df_for_corr = df[numeric_features].copy()
+        for col in df_for_corr.columns:
+            if df_for_corr[col].isna().any():
+                # Fill with median, not forward-fill (avoids temporal issues)
+                df_for_corr[col] = df_for_corr[col].fillna(df_for_corr[col].median())
+        
+        # df_for_corr = df[numeric_features].astype('float64')
+        corr_matrix = df_for_corr.corr().abs()
+        # corr_matrix = df[numeric_features].corr().abs()
+        self.numeric_features = df[numeric_features]
+        # Find highly correlated pairs
+        upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+        high_corr_pairs = []
+        corr_array = corr_matrix.values
+        for i in range(len(numeric_features)):
+            for j in range(i + 1, len(numeric_features)):
+                corr_value = corr_array[i, j]
+                if not pd.isna(corr_value) and corr_value > threshold:
+                    high_corr_pairs.append(
+                        (numeric_features[i], numeric_features[j], corr_value)
+                    )
+
+        if high_corr_pairs and self.verbose:
+            self._log(
+                f"\n Warning: {len(high_corr_pairs)} pairs with >{threshold:.1%} correlation"
+            )
+
+            # Get importance scores for deciding which to keep
+            # importance_dict = {f: i for i, f in enumerate(selected_features)}
+            importance_scores = self.selected_features.get('importance_scores', {})
+
+            if not importance_scores:
+                if self.verbose:
+                    self._log("   Using list positions as fallback importance")
+                importance_scores = {
+                    f: (len(selected_features) - i) / len(selected_features) 
+                    for i, f in enumerate(selected_features)
+                }
+            # Remove one from each highly correlated pair (keep higher importance)
+            to_remove = set()
+            removal_reasons = []
+
+        # return selected_features
+            for feat1, feat2, corr in high_corr_pairs:
+                # Skip if already marked for removal
+                if feat1 in to_remove or feat2 in to_remove:
+                    continue
+                    
+                # Keep both if both are essential
+                if feat1 in essential_features and feat2 in essential_features:
+                    if self.verbose:
+                        removal_reasons.append(f"  Kept both {feat1} & {feat2} (both essential, corr={corr:.3f})")
+                    continue
+                    
+                # If one is essential, remove the other
+                if feat1 in essential_features:
+                    to_remove.add(feat2)
+                    removal_reasons.append(f"  Removed {feat2} (corr={corr:.3f} with essential {feat1})")
+                elif feat2 in essential_features:
+                    to_remove.add(feat1)
+                    removal_reasons.append(f"  Removed {feat1} (corr={corr:.3f} with essential {feat2})")
+                else:
+                    # FIXED: Remove the one with LOWER importance
+                    imp1 = importance_scores.get(feat1, 0)
+                    imp2 = importance_scores.get(feat2, 0)
+                    
+                    if imp1 > imp2:
+                        to_remove.add(feat2)
+                        removal_reasons.append(
+                            f"  Removed {feat2} (imp={imp2:.4f}) over {feat1} (imp={imp1:.4f}), corr={corr:.3f}"
+                        )
+                    elif imp2 > imp1:
+                        to_remove.add(feat1)
+                        removal_reasons.append(
+                            f"  Removed {feat1} (imp={imp1:.4f}) over {feat2} (imp={imp2:.4f}), corr={corr:.3f}"
+                        )
+                    else:
+                        # If exactly equal importance, remove feat2 (deterministic choice)
+                        to_remove.add(feat2)
+                        removal_reasons.append(
+                            f"  Removed {feat2} (equal importance to {feat1}), corr={corr:.3f}"
+                        )
+
+            # Apply removals
+            selected_features = [f for f in selected_features if f not in to_remove]
+
+            if self.verbose and to_remove:
+                self._log(f"  -> Removed {len(to_remove)} redundant features:")
+                for reason in removal_reasons[:10]:  # Show first 10
+                    self._log(reason)
+                if len(removal_reasons) > 10:
+                    self._log(f"  ... and {len(removal_reasons)-10} more")
+                self._log(f"  -> Retained {len(selected_features)} features")
+
+        return selected_features
+
+    def _select_diverse_features_balanced(
+        self, importance_df: pd.DataFrame, target_n: int, min_threshold: float
+    ) -> List[str]:
+        """
+        Select diverse features with balanced representation from each category.
+        """
+        # Adjust threshold if too restrictive
+        if min_threshold > 0:
+            n_passing = len(importance_df[importance_df["importance"] >= min_threshold])
+            if n_passing < target_n * 0.5:
+                min_threshold = importance_df.nlargest(target_n * 2, "importance")[
+                    "importance"
+                ].min()
+                if self.verbose:
+                    self._log(
+                        f"  Adjusted min_threshold to {min_threshold:.4f} to allow more features"
+                    )
+
+        candidates = importance_df[importance_df["importance"] >= min_threshold].copy()
+
+        if len(candidates) < target_n:
+            candidates = importance_df.nlargest(
+                min(target_n * 2, len(importance_df)), "importance"
+            ).copy()
+        category_avg_importance = {}
+        category_feature_count = {}
+        
+        for category, features in self.feature_categories.items():
+            cat_features_in_candidates = [
+                f for f in features if f in candidates["feature"].values
+            ]
+            
+            category_feature_count[category] = len(cat_features_in_candidates)
+            
+            if cat_features_in_candidates:
+                cat_importance = candidates[
+                    candidates["feature"].isin(cat_features_in_candidates)
+                ]["importance"].mean()
+                category_avg_importance[category] = cat_importance
+            else:
+                category_avg_importance[category] = 0
+        
+        if self.verbose:
+            self._log("\n  Category Importance Analysis:")
+            for cat in sorted(category_avg_importance.keys()):
+                self._log(f"    {cat}: avg_imp={category_avg_importance[cat]:.4f}, "
+                    f"available={category_feature_count[cat]}")
+        
+        # IMPROVED: Data-driven minimum allocation
+        total_importance = sum(category_avg_importance.values())
+        
+        if total_importance > 0:
+            # Allocate proportionally to importance, with minimum of 2 per category
+            min_per_category = {}
+            for category in self.feature_categories.keys():
+                proportion = category_avg_importance.get(category, 0) / total_importance
+                # Allocate based on importance, but ensure minimum of 2 if features available
+                if category_feature_count.get(category, 0) > 0:
+                    allocated = max(2, int(target_n * proportion * 1.2))  # 1.2x boost
+                    # Cap at available features
+                    allocated = min(allocated, category_feature_count[category])
+                    min_per_category[category] = allocated
+                else:
+                    min_per_category[category] = 0
+        else:
+            # Fallback to fixed allocation if importance calculation fails
+            min_per_category = {
+                "intermittent": min(4, category_feature_count.get("intermittent", 0)),
+                "external": min(3, category_feature_count.get("external", 0)),  # REDUCED from 10!
+                "temporal": min(5, category_feature_count.get("temporal", 0)),
+                "interaction": min(3, category_feature_count.get("interaction", 0)),
+                "segment": min(4, category_feature_count.get("segment", 0)),
+                "target_lags": min(8, category_feature_count.get("target_lags", 0)) 
+            }
+        
+        if self.verbose:
+            self._log("\n  Target Allocation:")
+            for cat, count in min_per_category.items():
+                if count > 0:
+                    self._log(f"    {cat}: {count} features")
+        selected = []
+
+        for category, min_count in min_per_category.items():
+            if min_count == 0:
+                continue
+                
+            category_features = [
+                f
+                for f in self.feature_categories[category]
+                if f in candidates["feature"].values
+            ]
+
+            if category_features:
+                category_df = candidates[candidates["feature"].isin(category_features)]
+                category_top = category_df.nlargest(
+                    min(min_count, len(category_df)), "importance"
+                )
+                selected.extend(category_top["feature"].tolist())
+
+                if self.verbose:
+                    self._log(f"    -> {category}: selected {len(category_top)} features")
+
+        # Remove duplicates
+        selected = list(dict.fromkeys(selected))
+
+        # Second pass: Fill remaining slots with highest importance
+        remaining_slots = target_n - len(selected)
+        if remaining_slots > 0:
+            remaining_candidates = candidates[~candidates["feature"].isin(selected)]
+            if not remaining_candidates.empty:
+                additional = remaining_candidates.nlargest(
+                    min(remaining_slots, len(remaining_candidates)), "importance"
+                )
+                selected.extend(additional["feature"].tolist())
+                
+                if self.verbose:
+                    self._log(f"\n  -> Filled {min(remaining_slots, len(remaining_candidates))} "
+                        f"remaining slots with top importance features")
+
+        final_selected = selected[:target_n]
+        
+        if self.verbose:
+            self._log(f"\n  -> Total selected: {len(final_selected)} features")
+        
+        return final_selected
+
+    def _select_top_features(
+        self, importance_df: pd.DataFrame, target_n: int, min_threshold: float
+    ) -> List[str]:
+        """
+        Simple top-N selection based on importance.
+        """
+        candidates = importance_df[importance_df["importance"] >= min_threshold]
+
+        if len(candidates) < target_n:
+            candidates = importance_df
+
+        return candidates.nlargest(target_n, "importance")["feature"].tolist()
+
+    
+    def _categorize_features(self, df: pd.DataFrame, feature_cols=None):
+        """
+        Categorize features by type for better selection strategy.
+        """
+        if feature_cols is None:
+            feature_cols = [
+                c
+                for c in df.columns
+                if c
+                not in [self.date_column, self.target_column] + self.segmentation_columns
+            ]
+
+        # Clear existing categories
+        for cat in self.feature_categories:
+            self.feature_categories[cat] = []
+
+        for col in feature_cols:
+            col_lower = col.lower()
+
+            if any(
+                term in col_lower
+                for term in [
+                    "demand_prob",
+                    "periods_since",
+                    "zeros_last",
+                    "non_zero_cv",
+                    "intermittent",
+                    "demand_size",
+                    "avg_demand_interval",
+                ]
+            ):
+                self.feature_categories["intermittent"].append(col)
+            elif any(
+                term in col_lower
+                for term in [
+                    "wti",
+                    "rig",
+                    "arca",
+                    "dow",
+                    "fidelity",
+                    "oil",
+                    "gas",
+                    "chemical",
+                ]
+            ):
+                self.feature_categories["external"].append(col)
+            elif any(
+                term in col_lower
+                for term in [
+                    "month",
+                    "week",
+                    "quarter",
+                    "year",
+                    "fiscal",
+                    "holiday",
+                    "season",
+                    "day",
+                ]
+            ):
+                self.feature_categories["temporal"].append(col)
+            elif "_x_" in col_lower or "interaction" in col_lower or "vs_" in col_lower:
+                self.feature_categories["interaction"].append(col)
+            elif any(
+                term in col_lower
+                for term in [
+                    "segment",
+                    "region",
+                    "market",
+                    "price",
+                    "model_family",
+                    "premium",
+                    "energy",
+                    "momentum",
+                ]
+            ):
+                self.feature_categories["segment"].append(col)
+            elif "sales_qty" in col_lower and ("lag" in col_lower or "roll" in col_lower or "ema" in col_lower):
+                self.feature_categories["target_lags"].append(col)
+            elif "sales_qty_lag" in col_lower or f"{self.target_column.lower()}_lag" in col_lower:
+                self.feature_categories["target_lags"].append(col)
+            elif "sales_qty_roll" in col_lower or "sales_qty_ema" in col_lower:
+                self.feature_categories["target_lags"].append(col)
+            else:
+                # Then handle external lags
+                if "lag" in col_lower or "rolling" in col_lower:
+                    self.feature_categories["external"].append(col)
+
+        if self.verbose:
+            self._log("\nFeature Categories:")
+            for category, features in self.feature_categories.items():
+                self._log(f"  {category}: {len(features)} features")
+
+    def _quality_filter(
+        self,
+        df: pd.DataFrame,
+        essential_features: List[str],
+        max_missing_pct: float = 0.5,
+        min_variance: float = 1e-6,
+    ) -> List[str]:
+        """
+        Filter features based on data quality metrics.
+        """
+        feature_cols = [
+            c
+            for c in df.columns
+            if c
+            not in [self.date_column, self.target_column] + self.segmentation_columns
+        ]
+
+        quality_features = []
+        removed_features = {"missing": [], "zero_variance": [], "constant": []}
+
+        for col in feature_cols:
+
+            if col in essential_features:
+                quality_features.append(col)
+                continue
+            # Check missing percentage
+            missing_pct = df[col].isna().mean()
+            if missing_pct > max_missing_pct:
+                removed_features["missing"].append((col, missing_pct))
+                continue
+
+            # Check variance (for numeric columns)
+            if is_numeric_dtype(df[col]):
+                variance = df[col].var()
+                if variance < min_variance:
+                    removed_features["zero_variance"].append((col, variance))
+                    continue
+
+                # Check if constant
+                unique_vals = df[col].dropna().nunique()
+                if unique_vals <= 1:
+                    removed_features["constant"].append(col)
+                    continue
+
+            quality_features.append(col)
+
+        if self.verbose and any(removed_features.values()):
+            self._log("\nQuality Filtering Results (essential features protected):")
+            if removed_features["missing"]:
+                self._log(
+                    f"  Removed {len(removed_features['missing'])} features with >50% missing"
+                )
+            if removed_features["zero_variance"]:
+                self._log(
+                    f"  Removed {len(removed_features['zero_variance'])} features with zero variance"
+                )
+            if removed_features["constant"]:
+                self._log(
+                    f"  Removed {len(removed_features['constant'])} constant features"
+                )
+            self._log(
+                f"  Retained {len(quality_features)} features ({len(essential_features)} essential)"
+            )
+
+        return quality_features
+
+    def _remove_correlated_features(
+        self, df: pd.DataFrame, essential_features: List[str], threshold: float = 0.95
+    ) -> List[str]:
+        """
+        Remove highly correlated features to avoid multicollinearity.
+        """
+
+        if self.target_column not in df.columns:
+            numeric_cols = [col for col in df.columns if is_numeric_dtype(df[col])]
+            target_corr = {col: 0 for col in numeric_cols}
+        else:
+            target_corr = {}
+            numeric_cols = []
+
+            for col in df.columns:
+                if col != self.target_column and is_numeric_dtype(df[col]):
+                    numeric_cols.append(col)
+                    target_corr[col] = abs(df[col].corr(df[self.target_column]))
+
+        corr_matrix = df[numeric_cols].corr().abs()
+        upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+
+        to_drop = set()
+        for column in upper.columns:
+            if column in essential_features or column in to_drop:
+                continue
+
+            correlated = list(upper.index[upper[column] > threshold])
+
+            if correlated:
+                essential_correlated = [
+                    c for c in correlated if c in essential_features
+                ]
+                non_essential_correlated = [
+                    c
+                    for c in correlated
+                    if c not in essential_features and c not in to_drop
+                ]
+                if essential_correlated:
+                    to_drop.add(column)
+                elif non_essential_correlated:
+                    all_candidates = [column] + non_essential_correlated
+                    candidates_sorted = sorted(
+                        all_candidates,
+                        key=lambda x: target_corr.get(x, 0),
+                        reverse=True,
+                    )
+                    to_drop.update(candidates_sorted[1:])
+
+        features_to_keep = [
+            col
+            for col in df.columns
+            if col not in to_drop and col != self.target_column
+        ]
+
+        if self.verbose and to_drop:
+            self._log(f"\nMulticollinearity Check (essential features protected):")
+            self._log(
+                f"  Removed {len(to_drop)} highly correlated features (>{threshold:.0%} correlation)"
+            )
+            self._log(f"  Retained {len(features_to_keep)} features")
+
+        return features_to_keep
+
+    def get_selected_features_df(self, df):
+        """
+        Get dataframe with only the selected features plus essential columns.        
+        """
+        if not self.selected_features:
+            raise ValueError("No feature selection results found. Run select_features() first.")
+        
+        # Get selected feature names
+        selected_feature_names = self.selected_features['final']
+        
+        # Essential columns to always include
+        essential_cols = [self.date_column, self.target_column] + self.segmentation_columns
+        
+        # Add Model_Family if it exists and not already in segmentation columns
+        if 'Model_Family' in df.columns and 'Model_Family' not in essential_cols:
+            essential_cols.append('Model_Family')
+        
+        # Combine essential columns with selected features
+        all_cols = essential_cols + selected_feature_names
+        
+        # Remove duplicates while preserving order
+        all_cols = list(dict.fromkeys(all_cols))
+        
+        # Filter to only columns that exist in the dataframe
+        available_cols = [col for col in all_cols if col in df.columns]
+        
+        # Create filtered dataframe
+        df_filtered = df[available_cols].copy()
+        
+        if self.verbose:
+            self._log(f"\nFiltered dataframe created:")
+            self._log(f"  Original shape: {df.shape}")
+            self._log(f"  Filtered shape: {df_filtered.shape}")
+            self._log(f"  Selected features: {len(selected_feature_names)}")
+            self._log(f"  Total columns (including essential): {len(available_cols)}")
+        
+        return df_filtered
+
+    def rfecv_select(
+        self,
+        df_train: pd.DataFrame,
+        min_features: int = 20,
+        cv_splits: int = 5,
+        scoring: str = "neg_mean_absolute_error",
+        estimator: str = "lightgbm",
+        essential: bool = True,
+        drop_high_corr_after: bool = True,
+        corr_threshold: float = 0.90,
+        verbose: bool = True,
+    ):
+        """
+        Stable one-shot RFECV feature selection (no loops).
+        Assumes df_train already has features engineered (no regeneration inside).
+        """
+        # 0) Freeze universe (no in-place mutations)
+        df = df_train.copy()
+
+        # 1) Build X, y
+        ignore = [self.date_column, self.target_column] + self.segmentation_columns
+        feat_cols = [
+            c
+            for c in df.columns
+            if c not in ignore and pd.api.types.is_numeric_dtype(df[c])
+        ]
+        X = df[feat_cols].astype("float64").fillna(0.0).values
+        y = df[self.target_column].astype("float64").values
+
+        # 2) Estimator
+        if estimator.lower() in ("lightgbm", "lgb", "lgbm"):
+            base_est = lgb.LGBMRegressor(
+                objective="tweedie",
+                tweedie_variance_power=1.5,
+                learning_rate=0.05,
+                num_leaves=31,
+                min_data_in_leaf=20,
+                feature_fraction=1.0,
+                bagging_fraction=1.0,
+                bagging_freq=0,
+                lambda_l1=0.1,
+                lambda_l2=1.0,
+                random_state=self.random_state,
+                n_estimators=500,
+                force_row_wise=True,
+                verbose=-1,
+            )
+            # LightGBM plays nicely with feature importances + mixed scale
+        else:
+            raise ValueError("Only 'lightgbm' estimator implemented here.")
+
+        # 3) CV splitter (time-aware)
+        cv = TimeSeriesSplit(n_splits=cv_splits)
+
+        # 4) Run RFECV once (step=1 for stability)
+        if verbose:
+            self._log("Running RFECV (one pass, time-series aware)...")
+
+        selector = RFECV(
+            estimator=base_est,
+            step=1,
+            min_features_to_select=min_features,
+            cv=cv,
+            scoring=scoring,
+            n_jobs=1,
+        )
+        selector.fit(df[feat_cols].astype("float64").fillna(0.0), y)
+
+        mask = selector.support_
+        selected = [f for f, keep in zip(feat_cols, mask) if keep]
+
+        if verbose:
+            self._log(f"RFECV selected {len(selected)} features (min={min_features}).")
+            if hasattr(selector, "grid_scores_"):
+                self._log("RFECV CV curve (first 10):", selector.grid_scores_[:10])
+
+        # 5) Union essential if requested (no refill to target)
+        essential_present = []
+        if essential:
+            # Use your existing essential set, limited to available columns
+            for cat in self.essential_features.values():
+                essential_present += [c for c in cat if c in feat_cols]
+            # Add (dedup) and sort by original order to keep determinism
+            selected = list(dict.fromkeys(selected + essential_present))
+
+        # 6) Optional one-time correlation pruning (no refill)
+        if drop_high_corr_after and len(selected) > 1:
+            sub = df[selected].astype("float64").fillna(0.0)
+            corr = sub.corr().abs()
+            upper = corr.where(np.triu(np.ones(corr.shape), k=1).astype(bool))
+            to_drop = set()
+            # keep the earlier (more important by RFECV order) feature
+            for j in upper.columns:
+                high = upper.index[upper[j] > corr_threshold].tolist()
+                for i in high:
+                    if i not in to_drop and j not in to_drop:
+                        # Drop the one that appears later in the selected order
+                        if selected.index(i) > selected.index(j):
+                            to_drop.add(i)
+                        else:
+                            to_drop.add(j)
+            if to_drop and verbose:
+                self._log(
+                    f"Dropping {len(to_drop)} highly correlated features (> {corr_threshold:.0%})."
+                )
+            selected = [c for c in selected if c not in to_drop]
+
+        # 7) Build filtered dataframe (keep core identifiers and date + target)
+        keep_cols = list(
+            dict.fromkeys(
+                [self.date_column, self.target_column]
+                + self.segmentation_columns
+                + selected
+            )
+        )
+        df_filtered = df[keep_cols].copy()
+
+        # 8) Save results to the object for downstream use
+        self.selected_features = {
+            "final": selected,
+            "essential": essential_present,
+            "dataframe": df_filtered,
+            "rfecv_cv_scores": getattr(selector, "grid_scores_", None),
+        }
+
+        return self.selected_features
+
+    def _make_ts_cv(self, n_splits=5, test_size=26):
+        """Deterministic, time-series aware CV."""
+        # If your series is weekly, test_size=26 (~6 months) is sensible.
+        # Increase/decrease per horizon config.
+        return TimeSeriesSplit(n_splits=n_splits, test_size=test_size, gap=0)
+
+    def _build_lgbm(self, n_estimators=300, learning_rate=0.05):
+        """Default LightGBM regressor with deterministic settings."""
+        return lgb.LGBMRegressor(
+            objective="tweedie",
+            tweedie_variance_power=1.5,
+            n_estimators=n_estimators,
+            learning_rate=learning_rate,
+            num_leaves=31,
+            subsample=1.0,
+            colsample_bytree=1.0,
+            min_child_samples=20,
+            reg_alpha=0.1,
+            reg_lambda=1.0,
+            random_state=self.random_state,
+            n_jobs=1,
+        )
+
+    def get_essential_features_for_horizon(self, df, horizon):
+        """
+        Get essential features that are valid for a specific horizon.
+
+        This includes:
+        - All non-lag essential features (temporal, external, business)
+        - Target lag features that are valid for this horizon (lag > horizon)
+        """
+
+        essential = []
+
+        # Add all non-lag essential features
+        for category in ["core_business", "temporal", "external"]:
+            essential.extend(
+                [
+                    f
+                    for f in self.essential_features.get(category, [])
+                    if f in df.columns
+                ]
+            )
+
+        # Add valid target lags for this horizon
+        # Define which lags are "essential" for different horizon ranges
+        if horizon <= 4:
+            # Very short-term: need recent context
+            essential_lags =[5, 8, 13, 26] #[5, 8, 12, 26]
+        elif horizon <= 12:
+            # Short-term
+            essential_lags = [8, 13, 26, 52]#[13, 26, 52]
+        elif horizon <= 26:
+            # Mid-term
+            essential_lags =  [13, 26, 52]#[27, 52, 104]
+        else:
+            # Long-term
+            essential_lags =[26, 52, 104] #[53, 104, 156]
+
+        # Add lag features that exist in df and are valid
+        for lag in essential_lags:
+            lag_col = f"{self.target_column}_lag_{lag}"
+            if lag_col in df.columns and lag > horizon:
+                essential.append(lag_col)
+
+                # Also add corresponding Unknown flag if it exists
+                unknown_col = f"{lag_col}_Unknown"
+                if unknown_col in df.columns:
+                    essential.append(unknown_col)
+
+        # Add essential rolling features if they exist and are valid
+        for window in [8, 13]:#[4, 12]
+            if window > horizon:
+                for feat_type in ["rollmean", "rollstd"]:
+                    feat_col = f"{self.target_column}_{feat_type}_{window}"
+                    if feat_col in df.columns:
+                        essential.append(feat_col)
+
+                        unknown_col = f"{feat_col}_Unknown"
+                        if unknown_col in df.columns:
+                            essential.append(unknown_col)
+
+        if self.verbose:
+            self._log(
+                f"\n  Essential features for horizon {horizon}w: {len(essential)}"
+            )
+            lag_features = [
+                f for f in essential if "_lag_" in f and "_Unknown" not in f
+            ]
+            if lag_features:
+                self._log(f"    Essential lags: {lag_features}")
+
+        return essential
+    def _prune_trend_features(self, feature_cols, horizon: int) -> list:
+        """
+        Limit the number of trend features. Keep only a small, canonical set.
+        """
+        trend_set = set(self.feature_categories.get("trend", []))
+        if not trend_set:
+            return feature_cols
+
+        allowed = set(feature_cols)
+
+        # Canonical trend suffixes we allow
+        keep_suffixes = [
+            "_trend_4",
+            "_trend_8",
+            "_trend_13",
+            "_trend_26",
+        ]
+
+        for feat in feature_cols:
+            if feat not in trend_set:
+                continue
+
+            if not any(suf in feat for suf in keep_suffixes):
+                allowed.discard(feat)
+
+        return [f for f in feature_cols if f in allowed]
+
+    def _prune_external_features(self, candidate_features, horizon: int) -> list:
+        """
+        Aggressively prune external features before importance calculation.
+        Keep only a small, curated set of raw externals and a few simple lags.
+        """
+        externals = set(self.feature_categories.get("external", []))
+
+        if not externals:
+            return candidate_features
+
+        # Base external roots we care about
+        keep_roots = [
+            "WTI_Stock_Value",
+            "Total_Rig_Count",
+            "ARCA_OIL_And_GAS_Index",
+            "Dow_Jones_Index",
+            # add/remove based on your dataset
+        ]
+
+        allowed = set(candidate_features)
+
+        for feat in candidate_features:
+            if feat not in externals:
+                continue
+
+            root = feat
+            # Strip common suffix patterns to get the "base" name
+            for token in ["_lag_", "_rolling_", "_roll_", "_ma_", "_ewm_", "_trend_"]:
+                if token in root:
+                    root = root.split(token)[0]
+                    break
+
+            # Only keep external features whose root is in keep_roots
+            if not any(root.startswith(r) for r in keep_roots):
+                allowed.discard(feat)
+                continue
+
+            # If we keep it, limit the number of heavy-engineered variants:
+            # e.g., allow only a small set of lags/rolling windows
+            if "_lag_" in feat:
+                try:
+                    lag_val = int(feat.split("_lag_")[-1])
+                except ValueError:
+                    lag_val = None
+
+                # For long horizons, small lags are less useful
+                if lag_val is not None:
+                    if horizon <= 4 and lag_val not in (1, 4, 8, 13):
+                        allowed.discard(feat)
+                    elif 4 < horizon <= 12 and lag_val not in (4, 8, 13, 26):
+                        allowed.discard(feat)
+                    elif horizon > 12 and lag_val not in (8, 13, 26):
+                        allowed.discard(feat)
+
+            if any(tok in feat for tok in ["_rolling_", "_roll_", "_ma_"]):
+                # Keep only a couple of canonical windows
+                if not any(w in feat for w in ["_4", "_8", "_13", "_26"]):
+                    allowed.discard(feat)
+
+        return [f for f in candidate_features if f in allowed]
+    def _group_by_category(
+        self, features: List[str], essential_features: List[str]
+    ) -> Dict[str, List[str]]:
+        """
+        Group selected features by category.
+        """
+        grouped = {cat: [] for cat in self.feature_categories}
+        grouped["essential"] = essential_features
+
+        for feature in features:
+            if feature not in essential_features:
+                for category, cat_features in self.feature_categories.items():
+                    if feature in cat_features:
+                        grouped[category].append(feature)
+                        break
+
+        return grouped
+
+    def _validate_selection(
+        self,
+        df: pd.DataFrame,
+        selected_features: List[str],
+        essential_features: List[str],
+    ) -> Dict:
+        """
+        Validate the selected features with various checks.
+        """
+
+        validation = {
+            "n_features": len(selected_features),
+            "coverage_by_category": {},
+            "missing_stats": {},
+            "correlation_check": {},
+        }
+
+        # Category coverage
+        for category in self.feature_categories:
+            category_selected = [
+                f for f in selected_features if f in self.feature_categories[category]
+            ]
+            validation["coverage_by_category"][category] = {
+                "count": len(category_selected),
+                "percentage": len(category_selected)
+                / max(len(selected_features), 1)
+                * 100,
+            }
+
+        # Missing data statistics
+        for feature in selected_features:
+            if feature in df.columns:
+                validation["missing_stats"][feature] = df[feature].isna().mean() * 100
+
+        validation["avg_missing_pct"] = (
+            np.mean(list(validation["missing_stats"].values()))
+            if validation["missing_stats"]
+            else 0
+        )
+
+        # Correlation check
+        numeric_selected = [
+            f for f in selected_features if f in df.columns and is_numeric_dtype(df[f])
+        ]
+
+        if len(numeric_selected) > 1:
+            corr_matrix = df[numeric_selected].corr().abs()
+            corr_matrix = corr_matrix.copy()
+            corr_values = corr_matrix.to_numpy(copy=True)
+            np.fill_diagonal(corr_values, 0)
+            max_corr = corr_values.max()
+            validation["correlation_check"]["max_correlation"] = max_corr
+
+            # Find pairs with high correlation
+            validation["correlation_check"]["high_corr_pairs"] = []
+            for i in range(len(numeric_selected)):
+                for j in range(i + 1, len(numeric_selected)):
+                    corr_val = corr_matrix.iloc[i, j]
+                    if corr_val > 0.85:
+                        validation["correlation_check"]["high_corr_pairs"].append(
+                            {
+                                "feature1": numeric_selected[i],
+                                "feature2": numeric_selected[j],
+                                "correlation": corr_val,
+                            }
+                        )
+        validation["essential_coverage"] = {
+            "expected": len(essential_features),
+            "included": len([f for f in essential_features if f in selected_features]),
+            "missing": [f for f in essential_features if f not in selected_features],
+        }
+        if validation["essential_coverage"]["missing"]:
+            self._log(
+                f"\n WARNING: Missing essential features: {validation['essential_coverage']['missing']}"
+            )
+
+        return validation
+
+    def _prepare_importance_data(self):
+        """
+        Prepare feature importance data for export and visualization.
+        """
+        importance_scores = self.selected_features["importance_scores"]
+        by_category = self.selected_features["by_category"]
+        selected = self.selected_features["final"]
+
+        data = []
+        for feature in selected:
+            category = "uncategorized"
+            for cat, features in by_category.items():
+                if feature in features:
+                    category = cat
+                    break
+
+            data.append(
+                {
+                    "feature": feature,
+                    "importance": importance_scores.get(feature, 0),
+                    "category": category,
+                    "rank": 0,
+                }
+            )
+
+        df = pd.DataFrame(data)
+        df = df.sort_values("importance", ascending=False).reset_index(drop=True)
+        df["rank"] = range(1, len(df) + 1)
+
+        return df
+
+    def _print_selection_summary(self):
+        """
+        Print comprehensive summary of feature selection results.
+        """
+        self._log("\n" + "=" * 80)
+        self._log("FEATURE SELECTION SUMMARY")
+        self._log("=" * 80)
+
+        self._log(f"\nTotal features selected: {len(self.selected_features['final'])}")
+        self._log(f"  Essential features: {len(self.selected_features['essential'])}")
+        self._log(
+            f"  Importance-based: {len(self.selected_features['importance_selected'])}"
+        )
+
+        if self.selected_features["essential"]:
+            self._log("\nEssential Features Included:")
+            for feat in self.selected_features["essential"]:
+                importance = self.selected_features["importance_scores"].get(
+                    feat, "N/A"
+                )
+                self._log(f"  - {feat}: importance={importance}")
+
+        self._log("\nTop Importance-Based Features:")
+        for i, feat in enumerate(self.selected_features["importance_selected"][:10]):
+            importance = self.selected_features["importance_scores"].get(feat, 0)
+            self._log(f"  {i+1}. {feat}: {importance:.4f}")
+
+        self._log("\nFeatures by Category:")
+        for category, features in self.selected_features["by_category"].items():
+            if features:
+                self._log(f"\n{category.upper()} ({len(features)} features):")
+                for feat in features[:5]:
+                    importance = self.selected_features["importance_scores"].get(
+                        feat, 0
+                    )
+                    self._log(f"  - {feat}: {importance:.4f}")
+                if len(features) > 5:
+                    self._log(f"  ... and {len(features)-5} more")
+
+        self._log("\nValidation Results:")
+        val = self.selected_features["validation"]
+        self._log(f"  Average missing data: {val['avg_missing_pct']:.1f}%")
+        if "correlation_check" in val and "max_correlation" in val["correlation_check"]:
+            self._log(
+                f"  Max correlation between features: {val['correlation_check']['max_correlation']:.3f}"
+            )
+            if val["correlation_check"]["high_corr_pairs"]:
+                self._log(
+                    f"  Pairs with correlation > 0.85: {len(val['correlation_check']['high_corr_pairs'])}"
+                )
+
+        self._log("\n" + "=" * 80)
+
+    def diagnose_feature_issues(self, df: pd.DataFrame, top_n: int = 10) -> Dict:
+        """
+        Diagnose potential issues with features, especially for intermittent demand.
+        """
+        diagnosis = {
+            "suspicious_features": [],
+            "zero_variance": [],
+            "high_correlation_pairs": [],
+            "leakage_candidates": [],
+            "recommendations": [],
+        }
+
+        feature_cols = [
+            c
+            for c in df.columns
+            if c
+            not in [self.date_column, self.target_column] + self.segmentation_columns
+        ]
+
+        # Check for potential leakage
+        for col in feature_cols:
+            if is_numeric_dtype(df[col]):
+                # Check correlation with target
+                corr_with_target = abs(df[col].corr(df[self.target_column]))
+
+                # Features with extremely high correlation might be leaking
+                if corr_with_target > 0.9:
+                    diagnosis["leakage_candidates"].append(
+                        {
+                            "feature": col,
+                            "correlation": corr_with_target,
+                            "reason": "Very high correlation with target",
+                        }
+                    )
+
+                # Check if feature is derived from target
+                if any(
+                    term in col.lower()
+                    for term in ["demand", "sales", "qty", "cv", "zero"]
+                ):
+                    # Check if it's too closely related to recent target values
+                    recent_correlation = df[col].shift(-1).corr(df[self.target_column])
+                    if abs(recent_correlation) > 0.8:
+                        diagnosis["suspicious_features"].append(
+                            {
+                                "feature": col,
+                                "issue": "Possibly derived from target",
+                                "correlation": recent_correlation,
+                            }
+                        )
+
+        # Check variance
+        for col in feature_cols:
+            if is_numeric_dtype(df[col]):
+                variance = df[col].var()
+                if variance < 1e-10:
+                    diagnosis["zero_variance"].append(col)
+
+        # Check for perfect or near-perfect correlations between features
+        numeric_cols = [c for c in feature_cols if is_numeric_dtype(df[c])]
+        if len(numeric_cols) > 1:
+            corr_matrix = df[numeric_cols].corr().abs()
+            for i in range(len(numeric_cols)):
+                for j in range(i + 1, len(numeric_cols)):
+                    if corr_matrix.iloc[i, j] > 0.95:
+                        diagnosis["high_correlation_pairs"].append(
+                            {
+                                "feature1": numeric_cols[i],
+                                "feature2": numeric_cols[j],
+                                "correlation": corr_matrix.iloc[i, j],
+                            }
+                        )
+
+        # Generate recommendations
+        if diagnosis["leakage_candidates"]:
+            diagnosis["recommendations"].append(
+                "Remove or review features with potential target leakage"
+            )
+
+        if diagnosis["zero_variance"]:
+            diagnosis["recommendations"].append(
+                f"Remove {len(diagnosis['zero_variance'])} zero-variance features"
+            )
+
+        if len(diagnosis["high_correlation_pairs"]) > 10:
+            diagnosis["recommendations"].append(
+                "Many highly correlated features detected - consider more aggressive correlation filtering"
+            )
+
+        # Check intermittent demand characteristics
+        zero_demand_pct = (df[self.target_column] == 0).mean() * 100
+        if zero_demand_pct > 50:
+            diagnosis["recommendations"].append(
+                f"High zero demand ({zero_demand_pct:.1f}%) - ensure intermittent features are properly calculated"
+            )
+
+        return diagnosis
+
+    def visualize_and_export(self, df, output_dir="feature_selection", show_plots=True):
+        """
+        Generate visualizations and export feature selection results to files.
+        """
+        if not self.selected_features:
+            raise ValueError(
+                "No feature selection results found. Run select_features() first."
+            )
+
+        # Create output directory
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        if self.verbose:
+            self._log(f"\nExporting results to: {output_path.absolute()}")
+
+        results = {}
+
+        # 1. Export feature importance to CSV
+        importance_data = self._prepare_importance_data()
+        csv_path = output_path / "feature_importance.csv"
+        importance_data.to_csv(csv_path, index=False)
+        results["importance_csv"] = csv_path
+        if self.verbose:
+            self._log(f"  -> Feature importance saved: {csv_path.name}")
+
+        # 2. Create and save feature importance plot
+        fig_importance = self._plot_feature_importance(importance_data)
+        importance_plot_path = output_path / "feature_importance.png"
+        fig_importance.savefig(importance_plot_path, dpi=300, bbox_inches="tight")
+        results["importance_plot"] = importance_plot_path
+        if self.verbose:
+            self._log(f"  -> Importance plot saved: {importance_plot_path.name}")
+
+        # 3. Create and save correlation heatmap
+        fig_corr = self._plot_correlation_heatmap(df)
+        corr_plot_path = output_path / "feature_correlation_heatmap.png"
+        fig_corr.savefig(corr_plot_path, dpi=300, bbox_inches="tight")
+        results["correlation_plot"] = corr_plot_path
+        if self.verbose:
+            self._log(f"  -> Correlation heatmap saved: {corr_plot_path.name}")
+
+        # 4. Create and save category distribution plot
+        fig_dist = self._plot_category_distribution()
+        dist_plot_path = output_path / "feature_category_distribution.png"
+        fig_dist.savefig(dist_plot_path, dpi=300, bbox_inches="tight")
+        results["distribution_plot"] = dist_plot_path
+        if self.verbose:
+            self._log(f"  -> Category distribution saved: {dist_plot_path.name}")
+
+        # 5. Export correlation matrix to CSV
+        corr_matrix = self._calculate_correlation_matrix(df)
+        corr_csv_path = output_path / "feature_correlations.csv"
+        corr_matrix.to_csv(corr_csv_path)
+        results["correlation_csv"] = corr_csv_path
+        if self.verbose:
+            self._log(f"  -> Correlation matrix saved: {corr_csv_path.name}")
+
+        # 6. Export summary statistics to CSV
+        summary_stats = self._create_summary_statistics(df)
+        summary_csv_path = output_path / "feature_summary_statistics.csv"
+        summary_stats.to_csv(summary_csv_path, index=False)
+        results["summary_csv"] = summary_csv_path
+        if self.verbose:
+            self._log(f"  -> Summary statistics saved: {summary_csv_path.name}")
+
+        # Store dataframes in results
+        results["importance_data"] = importance_data
+        results["correlation_matrix"] = corr_matrix
+        results["summary_stats"] = summary_stats
+
+        if show_plots:
+            plt.show()
+        else:
+            plt.close("all")
+
+        if self.verbose:
+            self._log(
+                f"\nAll results exported successfully to {output_path.absolute()}/"
+            )
+
+        return results
+
+    def _plot_feature_importance(self, importance_data, top_n=30):
+        """
+        Create a horizontal bar plot of feature importance.
+        """
+        plot_data = importance_data.head(top_n).sort_values("importance")
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 10))
+
+        # Define color palette for categories
+        category_colors = {
+            "intermittent": "#FF6B6B",
+            "external": "#4ECDC4",
+            "temporal": "#45B7D1",
+            "interaction": "#96CEB4",
+            "segment": "#FECA57",
+            "uncategorized": "#95A5A6",
+        }
+
+        # Plot 1: Horizontal bar chart
+        colors = [category_colors.get(cat, "#95A5A6") for cat in plot_data["category"]]
+        bars = ax1.barh(range(len(plot_data)), plot_data["importance"], color=colors)
+
+        ax1.set_yticks(range(len(plot_data)))
+        ax1.set_yticklabels(plot_data["feature"], fontsize=9)
+        ax1.set_xlabel("Importance Score", fontsize=12)
+        ax1.set_title(
+            f"Top {len(plot_data)} Feature Importance Scores",
+            fontsize=14,
+            fontweight="bold",
+        )
+        ax1.grid(True, alpha=0.3, axis="x")
+
+        # Add value labels on bars
+        for bar, value in zip(bars, plot_data["importance"]):
+            ax1.text(
+                value,
+                bar.get_y() + bar.get_height() / 2,
+                f"{value:.3f}",
+                ha="left",
+                va="center",
+                fontsize=8,
+            )
+
+        # Plot 2: Importance by category
+        category_importance = (
+            importance_data.groupby("category")
+            .agg({"importance": ["mean", "sum", "count"]})
+            .round(3)
+        )
+        category_importance.columns = ["mean_importance", "total_importance", "count"]
+        category_importance = category_importance.sort_values(
+            "total_importance", ascending=False
+        )
+
+        ax2.bar(
+            range(len(category_importance)),
+            category_importance["total_importance"],
+            color=[
+                category_colors.get(cat, "#95A5A6") for cat in category_importance.index
+            ],
+        )
+
+        ax2.set_xticks(range(len(category_importance)))
+        ax2.set_xticklabels(category_importance.index, rotation=45, ha="right")
+        ax2.set_ylabel("Total Importance", fontsize=12)
+        ax2.set_title("Total Importance by Category", fontsize=14, fontweight="bold")
+        ax2.grid(True, alpha=0.3, axis="y")
+
+        # Add count labels
+        for i, (idx, row) in enumerate(category_importance.iterrows()):
+            ax2.text(
+                i,
+                row["total_importance"],
+                f"n={int(row['count'])}\navg={row['mean_importance']:.3f}",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+            )
+
+        plt.suptitle(
+            "Feature Importance Analysis", fontsize=16, fontweight="bold", y=1.02
+        )
+        plt.tight_layout()
+
+        return fig
+
+    def _plot_correlation_heatmap(self, df):
+        """
+        Create a correlation heatmap for selected features.
+        """
+        selected_features = self.selected_features["final"]
+        numeric_features = [
+            f
+            for f in selected_features
+            if f in df.columns
+            and df[f].dtype in ["float64", "int64", "float32", "int32"]
+        ]
+
+        corr_matrix = df[numeric_features].corr()
+
+        fig, ax = plt.subplots(figsize=(16, 12))
+
+        # Create mask for upper triangle
+        mask = np.triu(np.ones_like(corr_matrix), k=1)
+
+        # Create heatmap
+        sns.heatmap(
+            corr_matrix,
+            mask=mask,
+            annot=False,
+            cmap="coolwarm",
+            center=0,
+            vmin=-1,
+            vmax=1,
+            square=True,
+            linewidths=0.5,
+            cbar_kws={"shrink": 0.8, "label": "Correlation"},
+            ax=ax,
+        )
+
+        ax.set_title(
+            "Feature Correlation Heatmap", fontsize=16, fontweight="bold", pad=20
+        )
+
+        plt.setp(ax.get_xticklabels(), rotation=45, ha="right", fontsize=8)
+        plt.setp(ax.get_yticklabels(), rotation=0, fontsize=8)
+
+        # Add text box with high correlation pairs
+        high_corr_pairs = []
+        for i in range(len(numeric_features)):
+            for j in range(i + 1, len(numeric_features)):
+                corr_val = abs(corr_matrix.iloc[i, j])
+                if corr_val > 0.85:
+                    high_corr_pairs.append(
+                        f"{numeric_features[i][:20]} vs {numeric_features[j][:20]}: {corr_val:.3f}"
+                    )
+
+        if high_corr_pairs:
+            textstr = "High Correlations (>0.85):\n" + "\n".join(high_corr_pairs[:5])
+            if len(high_corr_pairs) > 5:
+                textstr += f"\n... and {len(high_corr_pairs)-5} more"
+
+            props = dict(boxstyle="round", facecolor="wheat", alpha=0.5)
+            ax.text(
+                0.02,
+                0.98,
+                textstr,
+                transform=ax.transAxes,
+                fontsize=9,
+                verticalalignment="top",
+                bbox=props,
+            )
+
+        plt.tight_layout()
+
+        return fig
+
+    def _plot_category_distribution(self):
+        """
+        Create a pie chart showing feature distribution by category.
+        """
+        by_category = self.selected_features["by_category"]
+
+        categories = []
+        counts = []
+        for cat, features in by_category.items():
+            if features:
+                categories.append(cat.capitalize())
+                counts.append(len(features))
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+
+        colors = ["#FF6B6B", "#4ECDC4", "#45B7D1", "#96CEB4", "#FECA57"]
+
+        wedges, texts, autotexts = ax1.pie(
+            counts, labels=categories, colors=colors, autopct="%1.1f%%", startangle=90
+        )
+        ax1.set_title(
+            "Feature Distribution by Category", fontsize=14, fontweight="bold"
+        )
+
+        for autotext in autotexts:
+            autotext.set_color("white")
+            autotext.set_fontweight("bold")
+
+        # Bar chart with feature names
+        ax2.axis("off")
+        y_position = 0.95
+
+        for cat, features in by_category.items():
+            if features:
+                ax2.text(
+                    0.1,
+                    y_position,
+                    f"{cat.upper()} ({len(features)} features):",
+                    fontsize=11,
+                    fontweight="bold",
+                )
+                y_position -= 0.08
+
+                for feat in features[:3]:
+                    importance = self.selected_features["importance_scores"].get(
+                        feat, 0
+                    )
+                    ax2.text(
+                        0.15,
+                        y_position,
+                        f"-> {feat}: {importance:.4f}",
+                        fontsize=9,
+                        fontfamily="monospace",
+                    )
+                    y_position -= 0.06
+
+                if len(features) > 3:
+                    ax2.text(
+                        0.15,
+                        y_position,
+                        f"  ... and {len(features)-3} more",
+                        fontsize=9,
+                        style="italic",
+                    )
+                    y_position -= 0.06
+
+                y_position -= 0.02
+
+        ax2.set_title("Selected Features by Category", fontsize=14, fontweight="bold")
+        ax2.set_xlim(0, 1)
+        ax2.set_ylim(0, 1)
+
+        plt.suptitle("Feature Category Analysis", fontsize=16, fontweight="bold")
+        plt.tight_layout()
+
+        return fig
+
+    def _calculate_correlation_matrix(self, df):
+        """
+        Calculate and return the correlation matrix for selected features.
+        """
+        selected_features = self.selected_features["final"]
+        numeric_features = [
+            f
+            for f in selected_features
+            if f in df.columns
+            and df[f].dtype in ["float64", "int64", "float32", "int32"]
+        ]
+
+        corr_matrix = df[numeric_features].corr()
+
+        return corr_matrix
+
+    def _create_summary_statistics(self, df):
+        """
+        Create comprehensive summary statistics for all selected features.
+        """
+        selected_features = self.selected_features["final"]
+        stats_list = []
+
+        for feature in selected_features:
+            if feature in df.columns:
+                col = df[feature]
+
+                # Find category
+                category = "uncategorized"
+                for cat, features in self.selected_features["by_category"].items():
+                    if feature in features:
+                        category = cat
+                        break
+
+                stats = {
+                    "feature": feature,
+                    "category": category,
+                    "importance": self.selected_features["importance_scores"].get(
+                        feature, 0
+                    ),
+                    "dtype": str(col.dtype),
+                    "missing_count": col.isna().sum(),
+                    "missing_pct": col.isna().mean() * 100,
+                    "unique_values": col.nunique(),
+                    "zeros_count": (
+                        (col == 0).sum() if col.dtype in ["float64", "int64"] else 0
+                    ),
+                    "zeros_pct": (
+                        (col == 0).mean() * 100
+                        if col.dtype in ["float64", "int64"]
+                        else 0
+                    ),
+                }
+
+                # Add numeric statistics if applicable
+                if col.dtype in ["float64", "int64", "float32", "int32"]:
+                    stats.update(
+                        {
+                            "mean": col.mean(),
+                            "std": col.std(),
+                            "min": col.min(),
+                            "q25": col.quantile(0.25),
+                            "median": col.median(),
+                            "q75": col.quantile(0.75),
+                            "max": col.max(),
+                            "cv": col.std() / col.mean() if col.mean() != 0 else 0,
+                        }
+                    )
+
+                stats_list.append(stats)
+
+        summary_df = pd.DataFrame(stats_list)
+        summary_df = summary_df.sort_values("importance", ascending=False)
+
+        return summary_df
