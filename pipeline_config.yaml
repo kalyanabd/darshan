@@ -1,0 +1,56 @@
+# Multi-Horizon Demand Forecasting Pipeline Configuration
+
+# Data Settings
+model_family_group: "3051L"
+model_family_list:
+  - "3051L"
+test_start_date: "2025-03-01"
+target_transformation: "log1p"
+
+# Forecasting Horizons
+horizons:
+  - 1
+  - 4
+  - 8
+  - 12
+  - 18
+  - 26
+  - 39
+  - 52
+
+# Feature Selection Parameters
+# Number of final features to keep per horizon
+target_n_features:
+  1: 45
+  4: 45
+  8: 40
+  12: 35
+  18: 35
+  26: 35
+  39: 35
+  52: 35
+
+# Training Settings
+random_seed: 42
+verbose: true
+tune_hyperparameters: false
+optuna_n_trials: 30
+optuna_timeout: 600
+use_gpu: false
+enable_mlflow: false
+mlflow_experiment_name: "demand_forecasting_production"
+cv_folds: 3
+early_stopping_rounds: 50
+model_selection_metric: "mase"
+time_weight_decay: 0.002
+zero_threshold: 0.15
+
+# Path Configuration
+output_dir: "outputs"
+model_results: "model_results"
+model_dir: "models"
+log_dir: "logs"
+pipeline_log: "logs/pipeline.log"
+preprocessing_log: "logs/preprocessing.log"
+feature_selection_log: "logs/feature_selection.log"
+model_training_log: "logs/model_training.log"
